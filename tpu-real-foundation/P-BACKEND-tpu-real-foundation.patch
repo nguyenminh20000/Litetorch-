@@ -1,0 +1,1829 @@
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt	2026-11-14 08:31:49.000000000 +0000
++++ b/CMakeLists.txt	2026-11-29 05:27:49.498266393 +0000
+@@ -7,6 +7,8 @@
+ include_directories(include)
+ 
+ file(GLOB_RECURSE SOURCES "src/*.cpp")
++list(FILTER SOURCES EXCLUDE REGEX "tpu/pjrt/hlo_builder\\.cpp$")
++list(FILTER SOURCES EXCLUDE REGEX "tpu/pjrt/tpu_pjrt_backend\\.cpp$")
+ 
+ find_package(Threads REQUIRED)
+ 
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/include/litetorch/backend.h b/include/litetorch/backend.h
+--- a/include/litetorch/backend.h	2026-11-14 08:31:49.000000000 +0000
++++ b/include/litetorch/backend.h	2026-11-29 05:27:49.498748591 +0000
+@@ -106,6 +106,9 @@
+     virtual bool is_tf32_enabled() const { return false; }
+     virtual void set_fp16_math_enabled(bool) {}
+     virtual bool is_fp16_math_enabled() const { return false; }
++    virtual bool is_real_tpu() const { return false; }
++    virtual int get_device_count() const { return 0; }
++    virtual std::string get_device_name(int device_id) const { (void)device_id; return ""; }
+ };
+ 
+ class BackendDispatcher {
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/include/litetorch/tpu.h b/include/litetorch/tpu.h
+--- a/include/litetorch/tpu.h	2026-11-14 08:31:49.000000000 +0000
++++ b/include/litetorch/tpu.h	2026-11-29 05:27:49.498786808 +0000
+@@ -13,6 +13,10 @@
+ void set_device(int device_id);
+ void synchronize();
+ std::string get_device_name(int device_id = 0);
++bool real_available();
++std::string mode();
++std::string platform_version();
++size_t compile_cache_size();
+ 
+ }
+ }
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/setup.py b/setup.py
+--- a/setup.py	2026-11-14 08:31:49.000000000 +0000
++++ b/setup.py	2026-11-29 05:27:49.498786808 +0000
+@@ -145,6 +145,8 @@
+ cpp_sources = sorted(glob.glob(os.path.join(SCRIPT_DIR, "src", "**", "*.cpp"), recursive=True))
+ if os.environ.get("LITETORCH_TPU_PJRT") != "1":
+     cpp_sources = [s for s in cpp_sources if "tpu/pjrt" not in s.replace(os.sep, "/")]
++cpp_sources = [s for s in cpp_sources if "tpu/pjrt/hlo_builder.cpp" not in s.replace(os.sep, "/")]
++cpp_sources = [s for s in cpp_sources if "tpu/pjrt/tpu_pjrt_backend.cpp" not in s.replace(os.sep, "/")]
+ 
+ inc_dirs = [
+     pybind11.get_include(),
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/backend/backend.cpp b/src/backend/backend.cpp
+--- a/src/backend/backend.cpp	2026-11-14 08:31:49.000000000 +0000
++++ b/src/backend/backend.cpp	2026-11-29 05:27:49.498786808 +0000
+@@ -4,6 +4,9 @@
+ #include "litetorch/allocator.h"
+ #include "litetorch/tensor.h"
+ #include "tpu/tpu_backend.h"
++#ifdef LITETORCH_TPU_PJRT
++#include "tpu/pjrt/tpu_real_backend.h"
++#endif
+ #include <iostream>
+ #include <unordered_set>
+ #include <cstdlib>
+@@ -539,12 +542,26 @@
+         gpu_backend_ = nullptr;
+     }
+ 
+-    auto tpu = std::make_shared<TPUBackend>();
+-    if (tpu->is_available()) {
+-        std::cout << "[litetorch Info] Google TPU (Systolic Array) successfully initialized.\n";
+-        tpu_backend_ = tpu;
++    const char* real_env = std::getenv("LITETORCH_TPU_REAL");
++    bool real_requested = real_env && std::string(real_env) == "1";
++    bool no_tpu = std::getenv("LITETORCH_NO_TPU") != nullptr;
++    if (real_requested && !no_tpu) {
++#ifdef LITETORCH_TPU_PJRT
++        auto real = std::make_shared<tpu_real::TpuRealBackend>();
++        std::cout << "[litetorch Info] TPU mode: real (PJRT/HLO)\n";
++        tpu_backend_ = real;
++#else
++        throw std::runtime_error("[litetorch Error] TPU real path: LITETORCH_TPU_REAL=1 requires a LITETORCH_TPU_PJRT=1 build");
++#endif
+     } else {
+-        tpu_backend_ = nullptr;
++        auto tpu = std::make_shared<TPUBackend>();
++        if (tpu->is_available()) {
++            std::cout << "[litetorch Info] Google TPU (Systolic Array) successfully initialized.\n";
++            std::cout << "[litetorch Info] TPU mode: shim (no on-chip compute)\n";
++            tpu_backend_ = tpu;
++        } else {
++            tpu_backend_ = nullptr;
++        }
+     }
+ }
+ 
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/backend/tpu/pjrt/tpu_real_backend.cpp b/src/backend/tpu/pjrt/tpu_real_backend.cpp
+--- a/src/backend/tpu/pjrt/tpu_real_backend.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/src/backend/tpu/pjrt/tpu_real_backend.cpp	2026-11-29 05:27:49.498910473 +0000
+@@ -0,0 +1,470 @@
++#include "tpu_real_backend.h"
++#include "tpu_real_emitter.h"
++#include "tpu_real_pjrt.h"
++#include "pjrt_client.h"
++#include "../../../../third_party/pjrt/pjrt_c_api.h"
++#include <cstdio>
++#include <cstring>
++#include <stdexcept>
++
++namespace litetorch {
++namespace tpu_real {
++
++struct TpuRealBuffer {
++    size_t bytes = 0;
++    PJRT_Buffer* buf = nullptr;
++    std::vector<int64_t> dims;
++    int pjrt_type = 0;
++    size_t buf_byte_offset = 0;
++    size_t buf_bytes = 0;
++    std::vector<uint8_t> shadow;
++    bool shadow_valid = false;
++    int device = 0;
++};
++
++namespace {
++
++void throw_unlowered(const char* op) {
++    throw_real(std::string(op) + " has no lowering on the TPU real path");
++}
++
++int element_type_for(bool bf16) {
++    return bf16 ? PJRT_Buffer_Type_BF16 : PJRT_Buffer_Type_F32;
++}
++
++size_t element_size_for(bool bf16) {
++    return bf16 ? 2 : 4;
++}
++
++}
++
++TpuRealBackend::TpuRealBackend() : client_(tpu_pjrt::PjrtClient::instance()), cache_(client_) {
++    if (!client_.initialize()) throw_real("PJRT client initialization failed: " + client_.last_error());
++    size_t opts_size = 0;
++    const unsigned char* opts = compile_options_11_bytes(&opts_size);
++    int replicas = -1;
++    int partitions = -1;
++    bool spmd = false;
++    bool propagate = false;
++    if (!decode_compile_options_11(opts, opts_size, &replicas, &partitions, &spmd, &propagate) || replicas != 1 || partitions != 1 || !spmd || !propagate) {
++        throw_real("compile options decode-check failed: (1,1) bytes do not decode to replicas=1 partitions=1 use_spmd_partitioning=true allow_spmd_sharding_propagation_to_output=[true]");
++    }
++    platform_version_ = ::litetorch::tpu_real::platform_version(client_);
++    const PJRT_Api* api = client_.api();
++    if (api && api->pjrt_api_version.minor_version < PJRT_API_MINOR) {
++        std::fprintf(stderr, "[litetorch Warning] TPU real path: runtime PJRT API minor %d is older than header minor %d\n",
++            api->pjrt_api_version.minor_version, PJRT_API_MINOR);
++    }
++}
++
++TpuRealBackend::~TpuRealBackend() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    for (auto& kv : buffers_) {
++        if (kv.second->buf) destroy_buffer(client_, kv.second->buf);
++    }
++    buffers_.clear();
++    cache_.clear();
++}
++
++bool TpuRealBackend::is_available() const {
++    return client_.is_available();
++}
++
++void* TpuRealBackend::allocate(size_t size) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    std::unique_ptr<TpuRealBuffer> rec(new TpuRealBuffer());
++    rec->bytes = size;
++    rec->device = current_device_id_;
++    void* token = rec.get();
++    buffers_.emplace(token, std::move(rec));
++    return token;
++}
++
++void TpuRealBackend::free(void* ptr) {
++    if (!ptr) return;
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto it = buffers_.find(ptr);
++    if (it == buffers_.end()) {
++        std::fprintf(stderr, "[litetorch Error] TPU real path: free called on unknown buffer token\n");
++        return;
++    }
++    TpuRealBuffer& rec = *it->second;
++    if (rec.buf) {
++        try {
++            await_buffer_ready(client_, rec.buf);
++        } catch (const std::exception& e) {
++            note_error(e.what());
++            std::fprintf(stderr, "%s\n", e.what());
++        }
++        destroy_buffer(client_, rec.buf);
++        rec.buf = nullptr;
++    }
++    buffers_.erase(it);
++}
++
++void TpuRealBackend::read(void* ptr, size_t size, void* host_ptr, size_t offset) {
++    if (size == 0) return;
++    if (!host_ptr) throw_real("read: null host pointer");
++    std::lock_guard<std::mutex> lock(mutex_);
++    TpuRealBuffer& rec = record_or_throw(ptr);
++    if (offset + size > rec.bytes) throw_real("read: offset+size exceeds allocation");
++    if (rec.buf && rec.buf_byte_offset <= offset && offset + size <= rec.buf_byte_offset + rec.buf_bytes) {
++        std::vector<uint8_t> tmp(rec.buf_bytes);
++        buffer_to_host(client_, rec.buf, tmp.data(), rec.buf_bytes);
++        std::memcpy(host_ptr, tmp.data() + (offset - rec.buf_byte_offset), size);
++        return;
++    }
++    ensure_shadow(rec);
++    std::memcpy(host_ptr, rec.shadow.data() + offset, size);
++}
++
++void TpuRealBackend::write(void* ptr, size_t size, const void* host_ptr, size_t offset) {
++    if (size == 0) return;
++    if (!host_ptr) throw_real("write: null host pointer");
++    std::lock_guard<std::mutex> lock(mutex_);
++    TpuRealBuffer& rec = record_or_throw(ptr);
++    if (offset + size > rec.bytes) throw_real("write: offset+size exceeds allocation");
++    if (offset == 0 && size == rec.bytes) {
++        drop_device_buffer(rec);
++        rec.shadow.assign(static_cast<const uint8_t*>(host_ptr), static_cast<const uint8_t*>(host_ptr) + size);
++        rec.shadow_valid = true;
++        return;
++    }
++    ensure_shadow(rec);
++    std::memcpy(rec.shadow.data() + offset, host_ptr, size);
++}
++
++void TpuRealBackend::read_async(void* ptr, size_t size, void* host_ptr, size_t offset) {
++    read(ptr, size, host_ptr, offset);
++}
++
++void TpuRealBackend::write_async(void* ptr, size_t size, const void* host_ptr, size_t offset) {
++    write(ptr, size, host_ptr, offset);
++}
++
++void TpuRealBackend::copy(void* src, void* dst, size_t size, size_t src_offset, size_t dst_offset) {
++    if (size == 0) return;
++    std::lock_guard<std::mutex> lock(mutex_);
++    TpuRealBuffer& srec = record_or_throw(src);
++    TpuRealBuffer& drec = record_or_throw(dst);
++    if (src_offset + size > srec.bytes) throw_real("copy: source offset+size exceeds allocation");
++    if (dst_offset + size > drec.bytes) throw_real("copy: destination offset+size exceeds allocation");
++    ensure_shadow(srec);
++    ensure_shadow(drec);
++    std::memcpy(drec.shadow.data() + dst_offset, srec.shadow.data() + src_offset, size);
++}
++
++void TpuRealBackend::finish() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!sticky_error_.empty()) {
++        std::string err = sticky_error_;
++        sticky_error_.clear();
++        throw std::runtime_error(err);
++    }
++}
++
++void* TpuRealBackend::get_kernel(const std::string&, const std::string&, const std::string&) {
++    throw_unlowered("get_kernel");
++    return nullptr;
++}
++
++void* TpuRealBackend::get_precompiled_kernel(int) {
++    throw_unlowered("get_precompiled_kernel");
++    return nullptr;
++}
++
++void TpuRealBackend::launch(void*, const std::vector<size_t>&, const std::vector<size_t>&, const std::vector<void*>&, const std::vector<size_t>&) {
++    throw_real("launch: no runtime kernels on the TPU real path (compiled programs only)");
++}
++
++void TpuRealBackend::matmul(void* A, int64_t a_off, void* B, int64_t b_off, void* C, int64_t c_off, int64_t M, int64_t N, int64_t K) {
++    dot(A, a_off, B, b_off, C, c_off, M, N, K, false);
++}
++
++void TpuRealBackend::matmul_ex(void* A, int64_t a_off, bool trans_a, int64_t lda,
++                              void* B, int64_t b_off, bool trans_b, int64_t ldb,
++                              void* C, int64_t c_off, int64_t M, int64_t N, int64_t K) {
++    if (trans_a || trans_b) throw_real("matmul_ex: transposed operands not yet lowered (step 2)");
++    if (lda != K || ldb != N) throw_real("matmul_ex: leading dimensions do not match dense row-major layout");
++    matmul(A, a_off, B, b_off, C, c_off, M, N, K);
++}
++
++void TpuRealBackend::bmm(void*, int64_t, void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t, int64_t) {
++    throw_unlowered("bmm");
++}
++
++void TpuRealBackend::bmm_ex(void*, int64_t, bool, int64_t, int64_t, void*, int64_t, bool, int64_t, int64_t, void*, int64_t, int64_t, int64_t, int64_t, int64_t) {
++    throw_unlowered("bmm_ex");
++}
++
++void TpuRealBackend::matmul_half(void*, int64_t, void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t) {
++    throw_real("matmul_half: FP16 dot not yet lowered");
++}
++
++void TpuRealBackend::matmul_half_ex(void*, int64_t, bool, int64_t, void*, int64_t, bool, int64_t, void*, int64_t, int64_t, int64_t, int64_t) {
++    throw_real("matmul_half_ex: FP16 dot not yet lowered");
++}
++
++void TpuRealBackend::bmm_half(void*, int64_t, void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t, int64_t) {
++    throw_real("bmm_half: FP16 dot not yet lowered");
++}
++
++void TpuRealBackend::bmm_half_ex(void*, int64_t, bool, int64_t, int64_t, void*, int64_t, bool, int64_t, int64_t, void*, int64_t, int64_t, int64_t, int64_t, int64_t) {
++    throw_real("bmm_half_ex: FP16 dot not yet lowered");
++}
++
++void TpuRealBackend::matmul_fp8(void*, int64_t, void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t, float, float, float) {
++    throw_real("matmul_fp8: FP8 dot not supported on the TPU real path");
++}
++
++void TpuRealBackend::matmul_bf16(void* A, int64_t a_off, void* B, int64_t b_off, void* C, int64_t c_off, int64_t M, int64_t N, int64_t K) {
++    dot(A, a_off, B, b_off, C, c_off, M, N, K, true);
++}
++
++void TpuRealBackend::sum(void*, int64_t, void*, int64_t, int64_t) {
++    throw_unlowered("sum");
++}
++
++void TpuRealBackend::max(void*, int64_t, void*, int64_t, int64_t) {
++    throw_unlowered("max");
++}
++
++void TpuRealBackend::adamw_step(void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, int64_t, float, float, float, float, float, float, float) {
++    throw_unlowered("adamw_step");
++}
++
++void TpuRealBackend::adamw_8bit_step(void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, void*, int64_t, int, float, float, float, float, float, float, float) {
++    throw_unlowered("adamw_8bit_step");
++}
++
++void TpuRealBackend::flash_attention(void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, bool) {
++    throw_unlowered("flash_attention");
++}
++
++void TpuRealBackend::flash_attention_half(void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, bool) {
++    throw_unlowered("flash_attention_half");
++}
++
++void TpuRealBackend::flash_attention_backward(void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, bool) {
++    throw_unlowered("flash_attention_backward");
++}
++
++void TpuRealBackend::flash_attention_backward_half(void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, bool) {
++    throw_unlowered("flash_attention_backward_half");
++}
++
++void TpuRealBackend::cat_forward(void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {
++    throw_unlowered("cat_forward");
++}
++
++void TpuRealBackend::cat_backward(void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {
++    throw_unlowered("cat_backward");
++}
++
++void TpuRealBackend::moe_gate(void*, int64_t, void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t) {
++    throw_unlowered("moe_gate");
++}
++
++void TpuRealBackend::moe_gate_backward(void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t, int64_t) {
++    throw_unlowered("moe_gate_backward");
++}
++
++void TpuRealBackend::moe_expert_forward(void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {
++    throw_unlowered("moe_expert_forward");
++}
++
++void TpuRealBackend::moe_expert_backward(void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {
++    throw_unlowered("moe_expert_backward");
++}
++
++void* TpuRealBackend::start_recording() {
++    throw_unlowered("start_recording");
++    return nullptr;
++}
++
++void* TpuRealBackend::stop_recording(void*) {
++    throw_unlowered("stop_recording");
++    return nullptr;
++}
++
++void TpuRealBackend::launch_graph(void*) {
++    throw_unlowered("launch_graph");
++}
++
++void TpuRealBackend::free_graph(void*) {
++    throw_unlowered("free_graph");
++}
++
++void* TpuRealBackend::get_comm_stream() {
++    throw_unlowered("get_comm_stream");
++    return nullptr;
++}
++
++void TpuRealBackend::sync_stream(void*) {
++    finish();
++}
++
++void TpuRealBackend::set_device(int device_id) {
++    if (device_id < 0) throw_real("set_device: negative device ordinal");
++    if (device_id != 0) throw_real("set_device: only device 0 is supported in the foundation (multi-device selection not yet implemented)");
++    current_device_id_ = device_id;
++}
++
++int TpuRealBackend::get_device() {
++    return current_device_id_;
++}
++
++int TpuRealBackend::get_device_count() const {
++    return client_.num_devices();
++}
++
++std::string TpuRealBackend::get_device_name(int device_id) const {
++    if (device_id < 0 || device_id >= client_.num_devices()) throw_real("get_device_name: device ordinal out of range");
++    return device_kind(client_, device_id);
++}
++
++std::string TpuRealBackend::platform_version() const {
++    return platform_version_;
++}
++
++size_t TpuRealBackend::compile_cache_size() const {
++    return cache_.size();
++}
++
++double TpuRealBackend::last_compile_ms() const {
++    return last_compile_ms_;
++}
++
++bool TpuRealBackend::last_compile_cold() const {
++    return last_compile_cold_;
++}
++
++void TpuRealBackend::dot(void* A, int64_t a_off, void* B, int64_t b_off, void* C, int64_t c_off, int64_t M, int64_t N, int64_t K, bool bf16) {
++    if (!A || !B || !C) throw_real("dot: null buffer token");
++    if (M <= 0 || N <= 0 || K <= 0) throw_real("dot: non-positive dimension");
++    if (a_off < 0 || b_off < 0 || c_off < 0) throw_real("dot: negative element offset");
++    if (c_off != 0) throw_real("dot: nonzero output offset not yet supported");
++    size_t elem = element_size_for(bf16);
++    int element_type = element_type_for(bf16);
++    size_t a_bytes = static_cast<size_t>(M) * static_cast<size_t>(K) * elem;
++    size_t b_bytes = static_cast<size_t>(K) * static_cast<size_t>(N) * elem;
++    size_t c_bytes = static_cast<size_t>(M) * static_cast<size_t>(N) * elem;
++    std::lock_guard<std::mutex> lock(mutex_);
++    TpuRealBuffer& rec_a = record_or_throw(A);
++    TpuRealBuffer& rec_b = record_or_throw(B);
++    TpuRealBuffer& rec_c = record_or_throw(C);
++    size_t a_byte_off = static_cast<size_t>(a_off) * elem;
++    size_t b_byte_off = static_cast<size_t>(b_off) * elem;
++    if (a_byte_off + a_bytes > rec_a.bytes) throw_real("dot: operand A range exceeds allocation");
++    if (b_byte_off + b_bytes > rec_b.bytes) throw_real("dot: operand B range exceeds allocation");
++    if (c_bytes != rec_c.bytes) throw_real("dot: output size does not match allocation");
++    bool temp_a = false;
++    bool temp_b = false;
++    void* buf_a = nullptr;
++    void* buf_b = nullptr;
++    std::shared_ptr<TpuRealExecutable> entry;
++    try {
++        buf_a = resolve_operand(rec_a, std::vector<int64_t>{M, K}, element_type, a_byte_off, a_bytes, &temp_a);
++        buf_b = resolve_operand(rec_b, std::vector<int64_t>{K, N}, element_type, b_byte_off, b_bytes, &temp_b);
++        std::string mlir = emit_dot_mlir(M, K, N, bf16);
++        std::string key = dot_cache_key(M, K, N, bf16, 0);
++        bool cold = false;
++        double compile_ms = 0.0;
++        entry = cache_.get_or_compile(key, mlir, &cold, &compile_ms);
++        last_compile_ms_ = compile_ms;
++        last_compile_cold_ = cold;
++        std::vector<PJRT_Buffer*> inputs;
++        inputs.push_back(static_cast<PJRT_Buffer*>(buf_a));
++        inputs.push_back(static_cast<PJRT_Buffer*>(buf_b));
++        std::vector<PJRT_Buffer*> outs = execute_single_device(client_, entry->exe, inputs, 1);
++        adopt_output(rec_c, outs[0], std::vector<int64_t>{M, N}, element_type, c_bytes);
++    } catch (...) {
++        if (temp_a && buf_a) destroy_buffer(client_, static_cast<PJRT_Buffer*>(buf_a));
++        if (temp_b && buf_b) destroy_buffer(client_, static_cast<PJRT_Buffer*>(buf_b));
++        throw;
++    }
++    if (temp_a) destroy_buffer(client_, static_cast<PJRT_Buffer*>(buf_a));
++    if (temp_b) destroy_buffer(client_, static_cast<PJRT_Buffer*>(buf_b));
++}
++
++TpuRealBuffer& TpuRealBackend::record_or_throw(void* token) {
++    if (!token) throw_real("unknown buffer token: null pointer");
++    auto it = buffers_.find(token);
++    if (it == buffers_.end()) throw_real("unknown buffer token: not allocated by this backend");
++    return *it->second;
++}
++
++void TpuRealBackend::ensure_shadow(TpuRealBuffer& rec) {
++    if (rec.buf) {
++        std::vector<uint8_t> shadow(rec.bytes, 0);
++        buffer_to_host(client_, rec.buf, shadow.data() + rec.buf_byte_offset, rec.buf_bytes);
++        destroy_buffer(client_, rec.buf);
++        rec.buf = nullptr;
++        rec.dims.clear();
++        rec.pjrt_type = 0;
++        rec.buf_byte_offset = 0;
++        rec.buf_bytes = 0;
++        rec.shadow.swap(shadow);
++        rec.shadow_valid = true;
++        return;
++    }
++    if (!rec.shadow_valid) {
++        rec.shadow.assign(rec.bytes, 0);
++        rec.shadow_valid = true;
++    }
++}
++
++void TpuRealBackend::drop_device_buffer(TpuRealBuffer& rec) {
++    if (rec.buf) {
++        destroy_buffer(client_, rec.buf);
++        rec.buf = nullptr;
++    }
++    rec.dims.clear();
++    rec.pjrt_type = 0;
++    rec.buf_byte_offset = 0;
++    rec.buf_bytes = 0;
++}
++
++void* TpuRealBackend::resolve_operand(TpuRealBuffer& rec, const std::vector<int64_t>& dims, int element_type, size_t byte_offset, size_t num_bytes, bool* is_temp_out) {
++    *is_temp_out = false;
++    if (num_bytes == 0) throw_real("dot: zero-size operand");
++    if (byte_offset + num_bytes > rec.bytes) throw_real("dot: operand range exceeds allocation");
++    if (rec.buf && rec.buf_byte_offset == byte_offset && rec.buf_bytes == num_bytes && rec.dims == dims && rec.pjrt_type == element_type) {
++        return rec.buf;
++    }
++    if (byte_offset == 0 && num_bytes == rec.bytes) {
++        ensure_shadow(rec);
++        PJRT_Buffer* buf = buffer_from_host(client_, rec.shadow.data(), num_bytes, dims, element_type);
++        rec.buf = buf;
++        rec.dims = dims;
++        rec.pjrt_type = element_type;
++        rec.buf_byte_offset = 0;
++        rec.buf_bytes = num_bytes;
++        rec.shadow.clear();
++        rec.shadow_valid = false;
++        return rec.buf;
++    }
++    ensure_shadow(rec);
++    std::vector<uint8_t> slice(rec.shadow.begin() + static_cast<std::ptrdiff_t>(byte_offset), rec.shadow.begin() + static_cast<std::ptrdiff_t>(byte_offset + num_bytes));
++    PJRT_Buffer* buf = buffer_from_host(client_, slice.data(), num_bytes, dims, element_type);
++    *is_temp_out = true;
++    return buf;
++}
++
++void TpuRealBackend::adopt_output(TpuRealBuffer& rec, void* out_buf, const std::vector<int64_t>& dims, int element_type, size_t num_bytes) {
++    if (rec.buf) destroy_buffer(client_, rec.buf);
++    rec.buf = static_cast<PJRT_Buffer*>(out_buf);
++    rec.dims = dims;
++    rec.pjrt_type = element_type;
++    rec.buf_byte_offset = 0;
++    rec.buf_bytes = num_bytes;
++    rec.shadow.clear();
++    rec.shadow_valid = false;
++}
++
++void TpuRealBackend::note_error(const std::string& msg) {
++    if (sticky_error_.empty()) sticky_error_ = msg;
++}
++
++}
++}
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/backend/tpu/pjrt/tpu_real_backend.h b/src/backend/tpu/pjrt/tpu_real_backend.h
+--- a/src/backend/tpu/pjrt/tpu_real_backend.h	1970-01-01 00:00:00.000000000 +0000
++++ b/src/backend/tpu/pjrt/tpu_real_backend.h	2026-11-29 05:27:49.498910473 +0000
+@@ -0,0 +1,116 @@
++#ifndef LITETORCH_TPU_REAL_BACKEND_H
++#define LITETORCH_TPU_REAL_BACKEND_H
++
++#include "litetorch/backend.h"
++#include "tpu_real_cache.h"
++#include <string>
++#include <vector>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <cstdint>
++
++namespace litetorch {
++namespace tpu_pjrt {
++class PjrtClient;
++}
++namespace tpu_real {
++
++struct TpuRealBuffer;
++
++class TpuRealBackend : public DeviceBackend {
++public:
++    TpuRealBackend();
++    ~TpuRealBackend() override;
++
++    bool is_available() const override;
++    bool is_real_tpu() const override { return true; }
++    void* allocate(size_t size) override;
++    void free(void* ptr) override;
++    void read(void* ptr, size_t size, void* host_ptr, size_t offset = 0) override;
++    void write(void* ptr, size_t size, const void* host_ptr, size_t offset = 0) override;
++    void read_async(void* ptr, size_t size, void* host_ptr, size_t offset = 0) override;
++    void write_async(void* ptr, size_t size, const void* host_ptr, size_t offset = 0) override;
++    void copy(void* src, void* dst, size_t size, size_t src_offset = 0, size_t dst_offset = 0) override;
++    void finish() override;
++
++    void* get_kernel(const std::string& program_name, const std::string& program_source, const std::string& kernel_name) override;
++    void* get_precompiled_kernel(int kernel_id) override;
++    void launch(void* kernel, const std::vector<size_t>& global_work_size, const std::vector<size_t>& local_work_size, const std::vector<void*>& args, const std::vector<size_t>& arg_sizes) override;
++
++    void matmul(void* A, int64_t a_off, void* B, int64_t b_off, void* C, int64_t c_off, int64_t M, int64_t N, int64_t K) override;
++    void matmul_ex(void* A, int64_t a_off, bool trans_a, int64_t lda,
++                   void* B, int64_t b_off, bool trans_b, int64_t ldb,
++                   void* C, int64_t c_off, int64_t M, int64_t N, int64_t K) override;
++    void bmm(void* A, int64_t a_off, void* B, int64_t b_off, void* C, int64_t c_off, int64_t B_batch, int64_t M, int64_t N, int64_t K) override;
++    void bmm_ex(void* A, int64_t a_off, bool trans_a, int64_t lda, int64_t stride_a,
++                void* B, int64_t b_off, bool trans_b, int64_t ldb, int64_t stride_b,
++                void* C, int64_t c_off, int64_t B_batch, int64_t M, int64_t N, int64_t K) override;
++    void matmul_half(void* A, int64_t a_off, void* B, int64_t b_off, void* C, int64_t c_off, int64_t M, int64_t N, int64_t K) override;
++    void matmul_half_ex(void* A, int64_t a_off, bool trans_a, int64_t lda,
++                        void* B, int64_t b_off, bool trans_b, int64_t ldb,
++                        void* C, int64_t c_off, int64_t M, int64_t N, int64_t K) override;
++    void bmm_half(void* A, int64_t a_off, void* B, int64_t b_off, void* C, int64_t c_off, int64_t B_batch, int64_t M, int64_t N, int64_t K) override;
++    void bmm_half_ex(void* A, int64_t a_off, bool trans_a, int64_t lda, int64_t stride_a,
++                     void* B, int64_t b_off, bool trans_b, int64_t ldb, int64_t stride_b,
++                     void* C, int64_t c_off, int64_t B_batch, int64_t M, int64_t N, int64_t K) override;
++    void matmul_fp8(void* A, int64_t a_off, void* B, int64_t b_off, void* C, int64_t c_off, int64_t M, int64_t N, int64_t K, float a_scale = 1.0f, float b_scale = 1.0f, float d_scale = 1.0f) override;
++    void matmul_bf16(void* A, int64_t a_off, void* B, int64_t b_off, void* C, int64_t c_off, int64_t M, int64_t N, int64_t K) override;
++
++    void sum(void* A, int64_t a_off, void* B, int64_t b_off, int64_t size) override;
++    void max(void* A, int64_t a_off, void* B, int64_t b_off, int64_t size) override;
++    void adamw_step(void* P, int64_t p_off, void* G, int64_t g_off, void* M, int64_t m_off, void* V, int64_t v_off, int64_t size, float lr, float beta1, float beta2, float eps, float weight_decay, float bias_correction1 = 1.0f, float bias_correction2 = 1.0f) override;
++    void adamw_8bit_step(void* P, int64_t p_off, void* G, int64_t g_off, void* M, int64_t m_off, void* V, int64_t v_off, void* M_scales, void* V_scales, int64_t size, int is_fp16, float lr, float beta1, float beta2, float eps, float weight_decay, float bias_correction1 = 1.0f, float bias_correction2 = 1.0f) override;
++    void flash_attention(void* Q, int64_t q_off, void* K, int64_t k_off, void* V, int64_t v_off, void* O, int64_t o_off, int64_t B, int64_t H, int64_t H_kv, int64_t Tq, int64_t Tk, int64_t D, float scale, bool causal) override;
++    void flash_attention_half(void* Q, int64_t q_off, void* K, int64_t k_off, void* V, int64_t v_off, void* O, int64_t o_off, int64_t B, int64_t H, int64_t H_kv, int64_t Tq, int64_t Tk, int64_t D, float scale, bool causal) override;
++    void flash_attention_backward(void* dQ, int64_t dq_off, void* dK, int64_t dk_off, void* dV, int64_t dv_off, void* O, int64_t o_off, void* dO, int64_t do_off, void* Q, int64_t q_off, void* K, int64_t k_off, void* V, int64_t v_off, int64_t B, int64_t H, int64_t H_kv, int64_t Tq, int64_t Tk, int64_t D, float scale, bool causal) override;
++    void flash_attention_backward_half(void* dQ, int64_t dq_off, void* dK, int64_t dk_off, void* dV, int64_t dv_off, void* O, int64_t o_off, void* dO, int64_t do_off, void* Q, int64_t q_off, void* K, int64_t k_off, void* V, int64_t v_off, int64_t B, int64_t H, int64_t H_kv, int64_t Tq, int64_t Tk, int64_t D, float scale, bool causal) override;
++
++    void cat_forward(void* input, int64_t in_off, void* output, int64_t out_off, int64_t outer_size, int64_t inner_size, int64_t dim_size, int64_t concat_dim_size, int64_t offset) override;
++    void cat_backward(void* grad_output, int64_t gout_off, void* grad_input, int64_t gin_off, int64_t outer_size, int64_t inner_size, int64_t dim_size, int64_t concat_dim_size, int64_t offset) override;
++    void moe_gate(void* logits, int64_t l_off, void* probs, int64_t p_off, void* indices, int64_t idx_off, int64_t N, int64_t E, int64_t top_k) override;
++    void moe_gate_backward(void* grad_output, int64_t gout_off, void* input, int64_t in_off, void* gate_weight, int64_t gw_off, void* probs, int64_t p_off, void* indices, int64_t idx_off, void* grad_input, int64_t gin_off, void* grad_gate_weight, int64_t ggw_off, int64_t N, int64_t D, int64_t E, int64_t top_k) override;
++    void moe_expert_forward(void* input, int64_t in_off, void* expert_weight, int64_t ew_off, void* expert_bias, int64_t eb_off, void* probs, int64_t p_off, void* indices, int64_t idx_off, void* output, int64_t out_off, int64_t N, int64_t D, int64_t out_features, int64_t expert_idx, int64_t top_k) override;
++    void moe_expert_backward(void* grad_output, int64_t gout_off, void* input, int64_t in_off, void* expert_weight, int64_t ew_off, void* expert_bias, int64_t eb_off, void* probs, int64_t p_off, void* indices, int64_t idx_off, void* grad_input, int64_t gin_off, void* grad_expert, int64_t ge_off, void* grad_bias, int64_t gb_off, void* grad_probs, int64_t gp_off, int64_t N, int64_t D, int64_t out_features, int64_t expert_idx, int64_t top_k) override;
++
++    void* start_recording() override;
++    void* stop_recording(void* stream_capture) override;
++    void launch_graph(void* graph) override;
++    void free_graph(void* graph) override;
++
++    void* get_comm_stream() override;
++    void sync_stream(void* stream) override;
++    void set_device(int device_id) override;
++    int get_device() override;
++    int get_device_count() const override;
++    std::string get_device_name(int device_id) const override;
++
++    std::string platform_version() const;
++    size_t compile_cache_size() const;
++    double last_compile_ms() const;
++    bool last_compile_cold() const;
++
++private:
++    void dot(void* A, int64_t a_off, void* B, int64_t b_off, void* C, int64_t c_off, int64_t M, int64_t N, int64_t K, bool bf16);
++    TpuRealBuffer& record_or_throw(void* token);
++    void ensure_shadow(TpuRealBuffer& rec);
++    void drop_device_buffer(TpuRealBuffer& rec);
++    void* resolve_operand(TpuRealBuffer& rec, const std::vector<int64_t>& dims, int element_type, size_t byte_offset, size_t num_bytes, bool* is_temp_out);
++    void adopt_output(TpuRealBuffer& rec, void* out_buf, const std::vector<int64_t>& dims, int element_type, size_t num_bytes);
++    void note_error(const std::string& msg);
++
++    tpu_pjrt::PjrtClient& client_;
++    TpuRealCache cache_;
++    std::unordered_map<void*, std::unique_ptr<TpuRealBuffer>> buffers_;
++    std::mutex mutex_;
++    int current_device_id_ = 0;
++    std::string platform_version_;
++    std::string sticky_error_;
++    double last_compile_ms_ = 0.0;
++    bool last_compile_cold_ = false;
++};
++
++}
++}
++
++#endif
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/backend/tpu/pjrt/tpu_real_cache.cpp b/src/backend/tpu/pjrt/tpu_real_cache.cpp
+--- a/src/backend/tpu/pjrt/tpu_real_cache.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/src/backend/tpu/pjrt/tpu_real_cache.cpp	2026-11-29 05:27:49.498970683 +0000
+@@ -0,0 +1,81 @@
++#include "tpu_real_cache.h"
++#include "tpu_real_pjrt.h"
++#include "tpu_real_emitter.h"
++#include "pjrt_client.h"
++#include <cstdlib>
++#include <vector>
++
++namespace litetorch {
++namespace tpu_real {
++
++namespace {
++
++size_t cache_cap_from_env() {
++    const char* v = std::getenv("LITETORCH_TPU_COMPILE_CACHE_MAX");
++    if (v && v[0]) {
++        long n = std::atol(v);
++        if (n > 0) return static_cast<size_t>(n);
++    }
++    return 1024;
++}
++
++}
++
++TpuRealCache::TpuRealCache(tpu_pjrt::PjrtClient& client) : client_(client), cap_(cache_cap_from_env()) {}
++
++TpuRealCache::~TpuRealCache() {
++    clear();
++}
++
++void TpuRealCache::evict_one_locked() {
++    if (lru_.empty()) return;
++    std::string oldest = lru_.back();
++    lru_.pop_back();
++    map_.erase(oldest);
++}
++
++std::shared_ptr<TpuRealExecutable> TpuRealCache::get_or_compile(const std::string& key, const std::string& mlir, bool* cold_out, double* compile_ms_out) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto it = map_.find(key);
++    if (it != map_.end()) {
++        lru_.remove(it->second.key);
++        lru_.push_front(it->second.key);
++        if (cold_out) *cold_out = false;
++        if (compile_ms_out) *compile_ms_out = it->second.value->compile_ms;
++        return it->second.value;
++    }
++    size_t opts_size = 0;
++    const unsigned char* opts = compile_options_11_bytes(&opts_size);
++    double compile_ms = 0.0;
++    PJRT_LoadedExecutable* exe = compile_stablehlo_text(client_, mlir, opts, opts_size, &compile_ms);
++    TpuRealExecutable* raw = new TpuRealExecutable();
++    raw->exe = exe;
++    raw->compile_ms = compile_ms;
++    std::shared_ptr<TpuRealExecutable> value(raw, [this](TpuRealExecutable* p) {
++        if (p->exe) destroy_executable(client_, p->exe);
++        delete p;
++    });
++    while (map_.size() >= cap_) evict_one_locked();
++    Entry entry;
++    entry.value = value;
++    entry.key = key;
++    map_.emplace(key, entry);
++    lru_.push_front(key);
++    if (cold_out) *cold_out = true;
++    if (compile_ms_out) *compile_ms_out = compile_ms;
++    return value;
++}
++
++size_t TpuRealCache::size() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return map_.size();
++}
++
++void TpuRealCache::clear() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    map_.clear();
++    lru_.clear();
++}
++
++}
++}
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/backend/tpu/pjrt/tpu_real_cache.h b/src/backend/tpu/pjrt/tpu_real_cache.h
+--- a/src/backend/tpu/pjrt/tpu_real_cache.h	1970-01-01 00:00:00.000000000 +0000
++++ b/src/backend/tpu/pjrt/tpu_real_cache.h	2026-11-29 05:27:49.498998746 +0000
+@@ -0,0 +1,50 @@
++#ifndef LITETORCH_TPU_REAL_CACHE_H
++#define LITETORCH_TPU_REAL_CACHE_H
++
++#include <string>
++#include <memory>
++#include <cstddef>
++#include <list>
++#include <mutex>
++#include <unordered_map>
++
++struct PJRT_LoadedExecutable;
++
++namespace litetorch {
++namespace tpu_pjrt {
++class PjrtClient;
++}
++namespace tpu_real {
++
++struct TpuRealExecutable {
++    PJRT_LoadedExecutable* exe = nullptr;
++    double compile_ms = 0.0;
++};
++
++class TpuRealCache {
++public:
++    explicit TpuRealCache(tpu_pjrt::PjrtClient& client);
++    ~TpuRealCache();
++    TpuRealCache(const TpuRealCache&) = delete;
++    TpuRealCache& operator=(const TpuRealCache&) = delete;
++    std::shared_ptr<TpuRealExecutable> get_or_compile(const std::string& key, const std::string& mlir, bool* cold_out, double* compile_ms_out);
++    size_t size() const;
++    void clear();
++
++private:
++    struct Entry {
++        std::shared_ptr<TpuRealExecutable> value;
++        std::string key;
++    };
++    void evict_one_locked();
++    tpu_pjrt::PjrtClient& client_;
++    std::unordered_map<std::string, Entry> map_;
++    std::list<std::string> lru_;
++    mutable std::mutex mutex_;
++    size_t cap_;
++};
++
++}
++}
++
++#endif
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/backend/tpu/pjrt/tpu_real_emitter.cpp b/src/backend/tpu/pjrt/tpu_real_emitter.cpp
+--- a/src/backend/tpu/pjrt/tpu_real_emitter.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/src/backend/tpu/pjrt/tpu_real_emitter.cpp	2026-11-29 05:27:49.499020488 +0000
+@@ -0,0 +1,160 @@
++#include "tpu_real_emitter.h"
++#include "tpu_real_pjrt.h"
++#include <cstdio>
++
++namespace litetorch {
++namespace tpu_real {
++
++namespace {
++
++const unsigned char kCompileOptions11[] = {0x1A, 0x09, 0x20, 0x01, 0x28, 0x01, 0x30, 0x01, 0x62, 0x01, 0x01};
++
++}
++
++std::string emit_dot_mlir(int64_t m, int64_t k, int64_t n, bool bf16) {
++    if (m <= 0 || k <= 0 || n <= 0) throw_real("dot emission: non-positive dimension");
++    char buf[2048];
++    const char* etype = bf16 ? "bf16" : "f32";
++    if (bf16) {
++        std::snprintf(buf, sizeof(buf),
++            "module @tpu_real_dot_bf16 {\n"
++            "  func.func public @main(%%arg0: tensor<%lldx%lldx%s>, %%arg1: tensor<%lldx%lldx%s>) -> tensor<%lldx%lldx%s> {\n"
++            "    %%0 = stablehlo.dot_general %%arg0, %%arg1, contracting_dims = [1] x [0] : (tensor<%lldx%lldx%s>, tensor<%lldx%lldx%s>) -> tensor<%lldx%lldxf32>\n"
++            "    %%1 = stablehlo.convert %%0 : (tensor<%lldx%lldxf32>) -> tensor<%lldx%lldx%s>\n"
++            "    func.return %%1 : tensor<%lldx%lldx%s>\n"
++            "  }\n"
++            "}\n",
++            (long long)m, (long long)k, etype,
++            (long long)k, (long long)n, etype,
++            (long long)m, (long long)n, etype,
++            (long long)m, (long long)k, etype,
++            (long long)k, (long long)n, etype,
++            (long long)m, (long long)n,
++            (long long)m, (long long)n,
++            (long long)m, (long long)n, etype,
++            (long long)m, (long long)n, etype);
++    } else {
++        std::snprintf(buf, sizeof(buf),
++            "module @tpu_real_dot {\n"
++            "  func.func public @main(%%arg0: tensor<%lldx%lldx%s>, %%arg1: tensor<%lldx%lldx%s>) -> tensor<%lldx%lldx%s> {\n"
++            "    %%0 = stablehlo.dot_general %%arg0, %%arg1, contracting_dims = [1] x [0] : (tensor<%lldx%lldx%s>, tensor<%lldx%lldx%s>) -> tensor<%lldx%lldx%s>\n"
++            "    func.return %%0 : tensor<%lldx%lldx%s>\n"
++            "  }\n"
++            "}\n",
++            (long long)m, (long long)k, etype,
++            (long long)k, (long long)n, etype,
++            (long long)m, (long long)n, etype,
++            (long long)m, (long long)k, etype,
++            (long long)k, (long long)n, etype,
++            (long long)m, (long long)n, etype,
++            (long long)m, (long long)n, etype);
++    }
++    return std::string(buf);
++}
++
++const unsigned char* compile_options_11_bytes(size_t* size_out) {
++    if (size_out) *size_out = sizeof(kCompileOptions11);
++    return kCompileOptions11;
++}
++
++bool decode_compile_options_11(const unsigned char* bytes, size_t size, int* replicas_out, int* partitions_out, bool* spmd_out, bool* propagate_out) {
++    if (!bytes || size == 0) return false;
++    size_t pos = 0;
++    auto read_varint = [&](uint64_t* out) -> bool {
++        uint64_t value = 0;
++        int shift = 0;
++        while (pos < size) {
++            unsigned char b = bytes[pos++];
++            value |= static_cast<uint64_t>(b & 0x7F) << shift;
++            if ((b & 0x80) == 0) {
++                *out = value;
++                return true;
++            }
++            shift += 7;
++            if (shift >= 64) return false;
++        }
++        return false;
++    };
++    int replicas = -1;
++    int partitions = -1;
++    bool spmd = false;
++    bool propagate = false;
++    bool saw_field3 = false;
++    while (pos < size) {
++        uint64_t tag = 0;
++        if (!read_varint(&tag)) return false;
++        uint64_t field = tag >> 3;
++        uint64_t wire = tag & 0x07;
++        if (field == 3 && wire == 2) {
++            uint64_t len = 0;
++            if (!read_varint(&len)) return false;
++            if (pos + len > size) return false;
++            size_t end = pos + static_cast<size_t>(len);
++            saw_field3 = true;
++            while (pos < end) {
++                uint64_t inner_tag = 0;
++                if (!read_varint(&inner_tag)) return false;
++                uint64_t inner_field = inner_tag >> 3;
++                uint64_t inner_wire = inner_tag & 0x07;
++                if (inner_wire == 0) {
++                    uint64_t value = 0;
++                    if (!read_varint(&value)) return false;
++                    if (inner_field == 4) replicas = static_cast<int>(value);
++                    else if (inner_field == 5) partitions = static_cast<int>(value);
++                    else if (inner_field == 6) spmd = (value != 0);
++                    else return false;
++                } else if (inner_wire == 2) {
++                    uint64_t inner_len = 0;
++                    if (!read_varint(&inner_len)) return false;
++                    if (pos + inner_len > end) return false;
++                    if (inner_field == 12) {
++                        for (size_t i = 0; i < inner_len; ++i) {
++                            if (bytes[pos + i] != 0) propagate = true;
++                        }
++                    } else {
++                        return false;
++                    }
++                    pos += static_cast<size_t>(inner_len);
++                } else {
++                    return false;
++                }
++            }
++            if (pos != end) return false;
++        } else if (wire == 0) {
++            uint64_t value = 0;
++            if (!read_varint(&value)) return false;
++        } else if (wire == 2) {
++            uint64_t len = 0;
++            if (!read_varint(&len)) return false;
++            if (pos + len > size) return false;
++            pos += static_cast<size_t>(len);
++        } else if (wire == 1) {
++            if (pos + 8 > size) return false;
++            pos += 8;
++        } else if (wire == 5) {
++            if (pos + 4 > size) return false;
++            pos += 4;
++        } else {
++            return false;
++        }
++    }
++    if (!saw_field3 || replicas < 0 || partitions < 0) return false;
++    if (replicas_out) *replicas_out = replicas;
++    if (partitions_out) *partitions_out = partitions;
++    if (spmd_out) *spmd_out = spmd;
++    if (propagate_out) *propagate_out = propagate;
++    return true;
++}
++
++std::string dot_cache_key(int64_t m, int64_t k, int64_t n, bool bf16, int device) {
++    char buf[256];
++    std::snprintf(buf, sizeof(buf), "dot|%s,%s|%lldx%lld,%lldx%lld|%s|%lldx%lld|trans=0,0|dev%d|1x1|stablehlo-text-v1",
++        bf16 ? "bf16" : "f32", bf16 ? "bf16" : "f32",
++        (long long)m, (long long)k, (long long)k, (long long)n,
++        bf16 ? "bf16" : "f32",
++        (long long)m, (long long)n, device);
++    return std::string(buf);
++}
++
++}
++}
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/backend/tpu/pjrt/tpu_real_emitter.h b/src/backend/tpu/pjrt/tpu_real_emitter.h
+--- a/src/backend/tpu/pjrt/tpu_real_emitter.h	1970-01-01 00:00:00.000000000 +0000
++++ b/src/backend/tpu/pjrt/tpu_real_emitter.h	2026-11-29 05:27:49.499046868 +0000
+@@ -0,0 +1,20 @@
++#ifndef LITETORCH_TPU_REAL_EMITTER_H
++#define LITETORCH_TPU_REAL_EMITTER_H
++
++#include <string>
++#include <vector>
++#include <cstddef>
++#include <cstdint>
++
++namespace litetorch {
++namespace tpu_real {
++
++std::string emit_dot_mlir(int64_t m, int64_t k, int64_t n, bool bf16);
++const unsigned char* compile_options_11_bytes(size_t* size_out);
++bool decode_compile_options_11(const unsigned char* bytes, size_t size, int* replicas_out, int* partitions_out, bool* spmd_out, bool* propagate_out);
++std::string dot_cache_key(int64_t m, int64_t k, int64_t n, bool bf16, int device);
++
++}
++}
++
++#endif
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/backend/tpu/pjrt/tpu_real_pjrt.cpp b/src/backend/tpu/pjrt/tpu_real_pjrt.cpp
+--- a/src/backend/tpu/pjrt/tpu_real_pjrt.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/src/backend/tpu/pjrt/tpu_real_pjrt.cpp	2026-11-29 05:27:49.499104394 +0000
+@@ -0,0 +1,243 @@
++#include "tpu_real_pjrt.h"
++#include "pjrt_client.h"
++#include "../../../../third_party/pjrt/pjrt_c_api.h"
++#include <chrono>
++#include <cstdio>
++#include <stdexcept>
++
++namespace litetorch {
++namespace tpu_real {
++
++namespace {
++
++double now_ms() {
++    auto t = std::chrono::steady_clock::now();
++    return std::chrono::duration<double, std::milli>(t.time_since_epoch()).count();
++}
++
++const PJRT_Api* api_or_throw(tpu_pjrt::PjrtClient& client) {
++    const PJRT_Api* api = client.api();
++    if (!api) throw_real("PJRT API unavailable (client not initialized)");
++    return api;
++}
++
++}
++
++void throw_real(const std::string& what) {
++    throw std::runtime_error("[litetorch Error] TPU real path: " + what);
++}
++
++void check_pjrt(tpu_pjrt::PjrtClient& client, PJRT_Error* err, const char* what) {
++    if (!err) return;
++    if (!client.check(err, what)) throw_real(client.last_error());
++}
++
++PJRT_LoadedExecutable* compile_stablehlo_text(tpu_pjrt::PjrtClient& client, const std::string& mlir, const unsigned char* opts, size_t opts_size, double* compile_ms_out) {
++    const PJRT_Api* api = api_or_throw(client);
++    if (mlir.empty()) throw_real("Client_Compile: empty StableHLO module");
++    if (!opts || opts_size == 0) throw_real("Client_Compile: missing compile options");
++    PJRT_Program prog{};
++    prog.struct_size = PJRT_Program_STRUCT_SIZE;
++    prog.code = const_cast<char*>(mlir.data());
++    prog.code_size = mlir.size();
++    prog.format = "mlir";
++    prog.format_size = 4;
++    PJRT_Client_Compile_Args args{};
++    args.struct_size = PJRT_Client_Compile_Args_STRUCT_SIZE;
++    args.client = client.client();
++    args.program = &prog;
++    args.compile_options = reinterpret_cast<const char*>(opts);
++    args.compile_options_size = opts_size;
++    double t0 = now_ms();
++    PJRT_Error* err = api->PJRT_Client_Compile(&args);
++    double ms = now_ms() - t0;
++    if (compile_ms_out) *compile_ms_out = ms;
++    check_pjrt(client, err, "Client_Compile");
++    if (!args.executable) throw_real("Client_Compile: returned null executable");
++    return args.executable;
++}
++
++std::vector<PJRT_Buffer*> execute_single_device(tpu_pjrt::PjrtClient& client, PJRT_LoadedExecutable* exe, const std::vector<PJRT_Buffer*>& inputs, size_t num_outputs) {
++    const PJRT_Api* api = api_or_throw(client);
++    if (!exe) throw_real("LoadedExecutable_Execute: null executable");
++    if (num_outputs == 0) throw_real("LoadedExecutable_Execute: module declares zero outputs");
++    PJRT_Device* device = client.default_device();
++    if (!device) throw_real("LoadedExecutable_Execute: no addressable device");
++    std::vector<int64_t> non_donatable(inputs.size());
++    for (size_t i = 0; i < inputs.size(); ++i) non_donatable[i] = static_cast<int64_t>(i);
++    std::vector<PJRT_Buffer*> outputs(num_outputs, nullptr);
++    PJRT_Buffer* const* arg_list = inputs.empty() ? nullptr : inputs.data();
++    PJRT_Buffer* const* arg_lists[1] = {arg_list};
++    PJRT_Buffer** output_lists[1] = {outputs.data()};
++    PJRT_Event* events[1] = {nullptr};
++    PJRT_ExecuteOptions opts{};
++    opts.struct_size = PJRT_ExecuteOptions_STRUCT_SIZE;
++    opts.non_donatable_input_indices = non_donatable.empty() ? nullptr : non_donatable.data();
++    opts.num_non_donatable_input_indices = non_donatable.size();
++    PJRT_LoadedExecutable_Execute_Args args{};
++    args.struct_size = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE;
++    args.executable = exe;
++    args.options = &opts;
++    args.argument_lists = arg_lists;
++    args.num_devices = 1;
++    args.num_args = inputs.size();
++    args.output_lists = output_lists;
++    args.device_complete_events = events;
++    args.execute_device = device;
++    check_pjrt(client, api->PJRT_LoadedExecutable_Execute(&args), "LoadedExecutable_Execute");
++    await_event(client, events[0], "Execute complete event");
++    for (size_t i = 0; i < num_outputs; ++i) {
++        if (!outputs[i]) throw_real("LoadedExecutable_Execute: missing output buffer");
++    }
++    return outputs;
++}
++
++PJRT_Buffer* buffer_from_host(tpu_pjrt::PjrtClient& client, const void* data, size_t bytes, const std::vector<int64_t>& dims, int element_type) {
++    const PJRT_Api* api = api_or_throw(client);
++    if (!data) throw_real("BufferFromHostBuffer: null host pointer");
++    size_t expect = 1;
++    for (int64_t d : dims) {
++        if (d <= 0) throw_real("BufferFromHostBuffer: non-positive dimension");
++        expect *= static_cast<size_t>(d);
++    }
++    size_t elem = 0;
++    switch (element_type) {
++        case PJRT_Buffer_Type_F32: elem = 4; break;
++        case PJRT_Buffer_Type_BF16: elem = 2; break;
++        default: throw_real("BufferFromHostBuffer: unsupported element type");
++    }
++    if (bytes != expect * elem) throw_real("BufferFromHostBuffer: byte size does not match dims");
++    PJRT_Client_BufferFromHostBuffer_Args args{};
++    args.struct_size = PJRT_Client_BufferFromHostBuffer_Args_STRUCT_SIZE;
++    args.client = client.client();
++    args.data = data;
++    args.type = static_cast<PJRT_Buffer_Type>(element_type);
++    args.dims = dims.data();
++    args.num_dims = dims.size();
++    args.host_buffer_semantics = PJRT_HostBufferSemantics_kImmutableOnlyDuringCall;
++    args.device = client.default_device();
++    check_pjrt(client, api->PJRT_Client_BufferFromHostBuffer(&args), "BufferFromHostBuffer");
++    if (!args.buffer) throw_real("BufferFromHostBuffer: returned null buffer");
++    await_event(client, args.done_with_host_buffer, "BufferFromHostBuffer done event");
++    return args.buffer;
++}
++
++void buffer_to_host(tpu_pjrt::PjrtClient& client, PJRT_Buffer* buf, void* out, size_t bytes) {
++    const PJRT_Api* api = api_or_throw(client);
++    if (!buf) throw_real("Buffer_ToHostBuffer: null buffer");
++    if (!out) throw_real("Buffer_ToHostBuffer: null host pointer");
++    await_buffer_ready(client, buf);
++    PJRT_Buffer_ToHostBuffer_Args args{};
++    args.struct_size = PJRT_Buffer_ToHostBuffer_Args_STRUCT_SIZE;
++    args.src = buf;
++    args.dst = out;
++    args.dst_size = bytes;
++    check_pjrt(client, api->PJRT_Buffer_ToHostBuffer(&args), "Buffer_ToHostBuffer");
++    await_event(client, args.event, "ToHostBuffer event");
++}
++
++void await_buffer_ready(tpu_pjrt::PjrtClient& client, PJRT_Buffer* buf) {
++    const PJRT_Api* api = api_or_throw(client);
++    if (!buf) throw_real("Buffer_ReadyEvent: null buffer");
++    PJRT_Buffer_ReadyEvent_Args args{};
++    args.struct_size = PJRT_Buffer_ReadyEvent_Args_STRUCT_SIZE;
++    args.buffer = buf;
++    check_pjrt(client, api->PJRT_Buffer_ReadyEvent(&args), "Buffer_ReadyEvent");
++    await_event(client, args.event, "Buffer ready event");
++}
++
++void await_event(tpu_pjrt::PjrtClient& client, PJRT_Event* ev, const char* what) {
++    if (!ev) return;
++    const PJRT_Api* api = api_or_throw(client);
++    PJRT_Event_Await_Args args{};
++    args.struct_size = PJRT_Event_Await_Args_STRUCT_SIZE;
++    args.event = ev;
++    check_pjrt(client, api->PJRT_Event_Await(&args), what);
++    PJRT_Event_Destroy_Args dargs{};
++    dargs.struct_size = PJRT_Event_Destroy_Args_STRUCT_SIZE;
++    dargs.event = ev;
++    PJRT_Error* derr = api->PJRT_Event_Destroy(&dargs);
++    if (derr) check_pjrt(client, derr, "Event_Destroy");
++}
++
++size_t buffer_on_device_bytes(tpu_pjrt::PjrtClient& client, PJRT_Buffer* buf) {
++    const PJRT_Api* api = api_or_throw(client);
++    if (!buf) throw_real("Buffer_OnDeviceSizeInBytes: null buffer");
++    PJRT_Buffer_OnDeviceSizeInBytes_Args args{};
++    args.struct_size = PJRT_Buffer_OnDeviceSizeInBytes_Args_STRUCT_SIZE;
++    args.buffer = buf;
++    check_pjrt(client, api->PJRT_Buffer_OnDeviceSizeInBytes(&args), "Buffer_OnDeviceSizeInBytes");
++    return args.on_device_size_in_bytes;
++}
++
++std::string platform_version(tpu_pjrt::PjrtClient& client) {
++    const PJRT_Api* api = api_or_throw(client);
++    PJRT_Client_PlatformVersion_Args args{};
++    args.struct_size = PJRT_Client_PlatformVersion_Args_STRUCT_SIZE;
++    args.client = client.client();
++    check_pjrt(client, api->PJRT_Client_PlatformVersion(&args), "PlatformVersion");
++    if (!args.platform_version) return "";
++    return std::string(args.platform_version, args.platform_version_size);
++}
++
++std::string device_kind(tpu_pjrt::PjrtClient& client, int index) {
++    const PJRT_Api* api = api_or_throw(client);
++    if (index < 0 || index >= client.num_devices()) throw_real("device_kind: device ordinal out of range");
++    PJRT_Client_AddressableDevices_Args dargs{};
++    dargs.struct_size = PJRT_Client_AddressableDevices_Args_STRUCT_SIZE;
++    dargs.client = client.client();
++    check_pjrt(client, api->PJRT_Client_AddressableDevices(&dargs), "AddressableDevices");
++    if (static_cast<size_t>(index) >= dargs.num_addressable_devices) throw_real("device_kind: device ordinal out of range");
++    PJRT_Device* dev = dargs.addressable_devices[index];
++    PJRT_Device_GetDescription_Args ddargs{};
++    ddargs.struct_size = PJRT_Device_GetDescription_Args_STRUCT_SIZE;
++    ddargs.device = dev;
++    check_pjrt(client, api->PJRT_Device_GetDescription(&ddargs), "Device_GetDescription");
++    PJRT_DeviceDescription_Kind_Args kargs{};
++    kargs.struct_size = PJRT_DeviceDescription_Kind_Args_STRUCT_SIZE;
++    kargs.device_description = ddargs.device_description;
++    check_pjrt(client, api->PJRT_DeviceDescription_Kind(&kargs), "DeviceDescription_Kind");
++    if (!kargs.device_kind) return "";
++    return std::string(kargs.device_kind, kargs.device_kind_size);
++}
++
++void destroy_buffer(tpu_pjrt::PjrtClient& client, PJRT_Buffer* buf) {
++    if (!buf) return;
++    const PJRT_Api* api = client.api();
++    if (!api) {
++        std::fprintf(stderr, "[litetorch Error] TPU real path: Buffer_Destroy skipped, PJRT API unavailable\n");
++        return;
++    }
++    PJRT_Buffer_Destroy_Args args{};
++    args.struct_size = PJRT_Buffer_Destroy_Args_STRUCT_SIZE;
++    args.buffer = buf;
++    PJRT_Error* err = api->PJRT_Buffer_Destroy(&args);
++    if (err) {
++        std::string msg;
++        if (client.check(err, "Buffer_Destroy")) msg = "";
++        else msg = client.last_error();
++        std::fprintf(stderr, "[litetorch Error] TPU real path: Buffer_Destroy failed: %s\n", msg.c_str());
++    }
++}
++
++void destroy_executable(tpu_pjrt::PjrtClient& client, PJRT_LoadedExecutable* exe) {
++    if (!exe) return;
++    const PJRT_Api* api = client.api();
++    if (!api) {
++        std::fprintf(stderr, "[litetorch Error] TPU real path: LoadedExecutable_Destroy skipped, PJRT API unavailable\n");
++        return;
++    }
++    PJRT_LoadedExecutable_Destroy_Args args{};
++    args.struct_size = PJRT_LoadedExecutable_Destroy_Args_STRUCT_SIZE;
++    args.executable = exe;
++    PJRT_Error* err = api->PJRT_LoadedExecutable_Destroy(&args);
++    if (err) {
++        std::string msg;
++        if (client.check(err, "LoadedExecutable_Destroy")) msg = "";
++        else msg = client.last_error();
++        std::fprintf(stderr, "[litetorch Error] TPU real path: LoadedExecutable_Destroy failed: %s\n", msg.c_str());
++    }
++}
++
++}
++}
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/backend/tpu/pjrt/tpu_real_pjrt.h b/src/backend/tpu/pjrt/tpu_real_pjrt.h
+--- a/src/backend/tpu/pjrt/tpu_real_pjrt.h	1970-01-01 00:00:00.000000000 +0000
++++ b/src/backend/tpu/pjrt/tpu_real_pjrt.h	2026-11-29 05:27:49.499134239 +0000
+@@ -0,0 +1,40 @@
++#ifndef LITETORCH_TPU_REAL_PJRT_H
++#define LITETORCH_TPU_REAL_PJRT_H
++
++#include <string>
++#include <vector>
++#include <cstddef>
++#include <cstdint>
++
++struct PJRT_Api;
++struct PJRT_Client;
++struct PJRT_Device;
++struct PJRT_Buffer;
++struct PJRT_LoadedExecutable;
++struct PJRT_Event;
++struct PJRT_Error;
++
++namespace litetorch {
++namespace tpu_pjrt {
++class PjrtClient;
++}
++namespace tpu_real {
++
++void throw_real(const std::string& what);
++void check_pjrt(tpu_pjrt::PjrtClient& client, PJRT_Error* err, const char* what);
++PJRT_LoadedExecutable* compile_stablehlo_text(tpu_pjrt::PjrtClient& client, const std::string& mlir, const unsigned char* opts, size_t opts_size, double* compile_ms_out);
++std::vector<PJRT_Buffer*> execute_single_device(tpu_pjrt::PjrtClient& client, PJRT_LoadedExecutable* exe, const std::vector<PJRT_Buffer*>& inputs, size_t num_outputs);
++PJRT_Buffer* buffer_from_host(tpu_pjrt::PjrtClient& client, const void* data, size_t bytes, const std::vector<int64_t>& dims, int element_type);
++void buffer_to_host(tpu_pjrt::PjrtClient& client, PJRT_Buffer* buf, void* out, size_t bytes);
++void await_buffer_ready(tpu_pjrt::PjrtClient& client, PJRT_Buffer* buf);
++void await_event(tpu_pjrt::PjrtClient& client, PJRT_Event* ev, const char* what);
++size_t buffer_on_device_bytes(tpu_pjrt::PjrtClient& client, PJRT_Buffer* buf);
++std::string platform_version(tpu_pjrt::PjrtClient& client);
++std::string device_kind(tpu_pjrt::PjrtClient& client, int index);
++void destroy_buffer(tpu_pjrt::PjrtClient& client, PJRT_Buffer* buf);
++void destroy_executable(tpu_pjrt::PjrtClient& client, PJRT_LoadedExecutable* exe);
++
++}
++}
++
++#endif
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/backend/tpu/tpu_backend.cpp b/src/backend/tpu/tpu_backend.cpp
+--- a/src/backend/tpu/tpu_backend.cpp	2026-11-14 08:31:49.000000000 +0000
++++ b/src/backend/tpu/tpu_backend.cpp	2026-11-29 05:27:49.499134239 +0000
+@@ -2,9 +2,7 @@
+ #include "common/tpu_common.h"
+ #include "litetorch/tpu.h"
+ #include "litetorch/thread_pool.h"
+-#ifdef LITETORCH_TPU_PJRT
+-#include "pjrt/tpu_pjrt_backend.h"
+-#else
++namespace litetorch {
+ namespace tpu_pjrt {
+ class TpuPjrtBackend {
+ public:
+@@ -23,6 +21,9 @@
+     bool add(const float*, const float*, float*, int64_t) { return false; }
+ };
+ }
++}
++#ifdef LITETORCH_TPU_PJRT
++#include "pjrt/tpu_real_backend.h"
+ #endif
+ #include <iostream>
+ #include <cstring>
+@@ -430,15 +431,13 @@
+ int device_count() {
+     auto backend = BackendDispatcher::get().get_tpu_backend();
+     if (!backend || !backend->is_available()) return 0;
+-    auto tpu_be = std::dynamic_pointer_cast<TPUBackend>(backend);
+-    return tpu_be ? tpu_be->get_device_count() : 0;
++    return backend->get_device_count();
+ }
+ 
+ int current_device() {
+     auto backend = BackendDispatcher::get().get_tpu_backend();
+     if (!backend) return 0;
+-    auto tpu_be = std::dynamic_pointer_cast<TPUBackend>(backend);
+-    return tpu_be ? tpu_be->current_device_id : 0;
++    return backend->get_device();
+ }
+ 
+ void set_device(int device_id) {
+@@ -458,8 +457,41 @@
+ std::string get_device_name(int device_id) {
+     auto backend = BackendDispatcher::get().get_tpu_backend();
+     if (!backend || !backend->is_available()) return "N/A";
+-    auto tpu_be = std::dynamic_pointer_cast<TPUBackend>(backend);
+-    return tpu_be ? tpu_be->get_device_name(device_id) : "Google TPU";
++    std::string name = backend->get_device_name(device_id);
++    return name.empty() ? "Google TPU" : name;
++}
++
++bool real_available() {
++    auto backend = BackendDispatcher::get().get_tpu_backend();
++    return backend && backend->is_real_tpu() && backend->is_available();
++}
++
++std::string mode() {
++    auto backend = BackendDispatcher::get().get_tpu_backend();
++    if (!backend || !backend->is_available()) return "unavailable";
++    return backend->is_real_tpu() ? "real" : "shim";
++}
++
++std::string platform_version() {
++#ifdef LITETORCH_TPU_PJRT
++    auto backend = BackendDispatcher::get().get_tpu_backend();
++    if (backend && backend->is_real_tpu()) {
++        auto real = std::dynamic_pointer_cast<tpu_real::TpuRealBackend>(backend);
++        if (real) return real->platform_version();
++    }
++#endif
++    return "";
++}
++
++size_t compile_cache_size() {
++#ifdef LITETORCH_TPU_PJRT
++    auto backend = BackendDispatcher::get().get_tpu_backend();
++    if (backend && backend->is_real_tpu()) {
++        auto real = std::dynamic_pointer_cast<tpu_real::TpuRealBackend>(backend);
++        if (real) return real->compile_cache_size();
++    }
++#endif
++    return 0;
+ }
+ 
+ }
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/backend/tpu/tpu_backend.h b/src/backend/tpu/tpu_backend.h
+--- a/src/backend/tpu/tpu_backend.h	2026-11-14 08:31:49.000000000 +0000
++++ b/src/backend/tpu/tpu_backend.h	2026-11-29 05:27:49.499217573 +0000
+@@ -67,8 +67,9 @@
+     void* get_comm_stream() override;
+     void sync_stream(void* stream) override;
+     void set_device(int device_id) override;
+-    int get_device_count() const;
+-    std::string get_device_name(int id) const;
++    int get_device() override { return current_device_id; }
++    int get_device_count() const override;
++    std::string get_device_name(int id) const override;
+ };
+ 
+ }
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/bindings/bind_tpu.cpp b/src/bindings/bind_tpu.cpp
+--- a/src/bindings/bind_tpu.cpp	2026-11-14 08:31:49.000000000 +0000
++++ b/src/bindings/bind_tpu.cpp	2026-11-29 05:27:49.499217573 +0000
+@@ -9,6 +9,10 @@
+         tpu_mod.def("set_device", &litetorch::tpu::set_device, py::arg("device_id") = 0);
+         tpu_mod.def("synchronize", &litetorch::tpu::synchronize);
+         tpu_mod.def("get_device_name", &litetorch::tpu::get_device_name, py::arg("device_id") = 0);
++        tpu_mod.def("real_available", &litetorch::tpu::real_available);
++        tpu_mod.def("mode", &litetorch::tpu::mode);
++        tpu_mod.def("platform_version", &litetorch::tpu::platform_version);
++        tpu_mod.def("compile_cache_size", &litetorch::tpu::compile_cache_size);
+ 
+         py::enum_<DataType>(m, "DataType")
+             .value("FP64", DataType::FP64)
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/ops/linear.cpp b/src/ops/linear.cpp
+--- a/src/ops/linear.cpp	2026-11-14 08:31:49.000000000 +0000
++++ b/src/ops/linear.cpp	2026-11-29 05:27:49.499217573 +0000
+@@ -305,6 +305,12 @@
+             int64_t lda = a_trans ? a->shape[0] : a_c->shape[1];
+             int64_t ldb = b_trans ? b->shape[0] : b_c->shape[1];
+             tpu->matmul_ex(a_c->gpu_data(), a_c->offset, a_trans, lda, b_c->gpu_data(), b_c->offset, b_trans, ldb, out->gpu_data(), out->offset, M, N, K);
++        } else if (tpu && tpu->is_available() && tpu->is_real_tpu() && a_c->dtype == DataType::BF16 && b_c->dtype == DataType::BF16) {
++            if (a_trans || b_trans) {
++                throw std::runtime_error("[litetorch Error] TPU real path: matmul_bf16 with transposed operands not yet lowered (step 2)");
++            }
++            run_gpu = true;
++            tpu->matmul_bf16(a_c->gpu_data(), a_c->offset, b_c->gpu_data(), b_c->offset, out->gpu_data(), out->offset, M, N, K);
+         }
+     }
+     if (!run_gpu) {
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/tensor/storage.cpp b/src/tensor/storage.cpp
+--- a/src/tensor/storage.cpp	2026-11-14 08:31:49.000000000 +0000
++++ b/src/tensor/storage.cpp	2026-11-29 05:27:49.499266393 +0000
+@@ -38,6 +38,9 @@
+             tpu->set_device(device.index);
+             gpu_data = (cl_mem)tpu->allocate(size * element_size());
+             if (!gpu_data) {
++                if (tpu->is_real_tpu()) {
++                    throw std::runtime_error("[litetorch Error] TPU real path: allocate returned null");
++                }
+                 this->device = Device(DeviceType::CPU, 0);
+                 cpu_data = (float*)CachingAllocator::get().allocate_cpu(size * element_size());
+             }
+@@ -77,6 +80,12 @@
+     if (device.type == DeviceType::META) {
+         throw std::runtime_error("[litetorch Error] Cannot access CPU pointer for a Tensor on META device");
+     }
++    if (device.type == DeviceType::TPU) {
++        auto tpu = BackendDispatcher::get().get_tpu_backend();
++        if (tpu && tpu->is_real_tpu()) {
++            throw std::runtime_error("[litetorch Error] TPU real path: no CPU pointer for a TPU tensor (use .cpu() to read back)");
++        }
++    }
+     std::lock_guard<std::mutex> storage_lock(storage_mutex_);
+     if (is_swapped) {
+         return cpu_data;
+@@ -220,6 +229,7 @@
+ }
+ 
+ void StorageImpl::evict_impl() {
++    if (device.type == DeviceType::TPU) return;
+     if (is_swapped || !gpu_data) return;
+ 
+     if (!cpu_data) {
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/src/tensor/tensor_core.cpp b/src/tensor/tensor_core.cpp
+--- a/src/tensor/tensor_core.cpp	2026-11-14 08:31:49.000000000 +0000
++++ b/src/tensor/tensor_core.cpp	2026-11-29 05:38:12.987259246 +0000
+@@ -429,9 +429,7 @@
+         }
+     } else if (tensor->device.type == DeviceType::TPU) {
+         auto tpu = BackendDispatcher::get().get_tpu_backend();
+-        float* cpu_ptr = tensor->storage->get_cpu_ptr();
+         size_t count = std::min(data.size(), static_cast<size_t>(tensor->numel()));
+-        std::copy(data.begin(), data.begin() + count, cpu_ptr + tensor->offset);
+         if (tpu && tensor->gpu_data()) {
+             tpu->write(tensor->gpu_data(), count * sizeof(float), data.data(), tensor->offset * sizeof(float));
+         }
+@@ -482,15 +480,14 @@
+         } else {
+             rt_gpu_write(tensor->gpu_data(), bytes, z.data(), tensor->offset * elem);
+         }
++    } else if (tensor->device.type == DeviceType::TPU) {
++        auto tpu = BackendDispatcher::get().get_tpu_backend();
++        if (tpu && tensor->gpu_data()) {
++            std::vector<uint8_t> z(bytes, 0);
++            tpu->write(tensor->gpu_data(), bytes, z.data(), tensor->offset * elem);
++        }
+     } else {
+         std::memset(reinterpret_cast<uint8_t*>(tensor->storage->get_cpu_ptr()) + tensor->offset * elem, 0, bytes);
+-        if (tensor->device.type == DeviceType::TPU) {
+-            auto tpu = BackendDispatcher::get().get_tpu_backend();
+-            if (tpu && tensor->gpu_data()) {
+-                std::vector<uint8_t> z(bytes, 0);
+-                tpu->write(tensor->gpu_data(), bytes, z.data(), tensor->offset * elem);
+-            }
+-        }
+     }
+     return tensor;
+ }
+@@ -651,7 +648,6 @@
+         }
+     } else if (tensor->device.type == DeviceType::TPU) {
+         auto tpu = BackendDispatcher::get().get_tpu_backend();
+-        std::memcpy(reinterpret_cast<uint8_t*>(tensor->storage->get_cpu_ptr()) + tensor->offset * elem, buf.data(), n * elem);
+         if (tpu && tensor->gpu_data()) {
+             tpu->write(tensor->gpu_data(), n * elem, buf.data(), tensor->offset * elem);
+         }
+@@ -679,8 +675,6 @@
+         }
+     } else if (tensor->device.type == DeviceType::TPU) {
+         auto tpu = BackendDispatcher::get().get_tpu_backend();
+-        float* cpu_ptr = tensor->storage->get_cpu_ptr();
+-        std::copy(data.begin(), data.end(), cpu_ptr + tensor->offset);
+         if (tpu && tensor->gpu_data()) {
+             tpu->write(tensor->gpu_data(), n * sizeof(float), data.data(), tensor->offset * sizeof(float));
+         }
+@@ -1035,9 +1029,17 @@
+     } else if (device.type == DeviceType::CPU && final_device.type == DeviceType::TPU) {
+         auto tpu = BackendDispatcher::get().get_tpu_backend();
+         float* cpu_src = storage->get_cpu_ptr();
+-        std::memcpy(new_storage->get_cpu_ptr(), cpu_src, storage->size * elem_sz);
+-        if (tpu && new_storage->get_gpu_ptr()) {
+-            tpu->write(new_storage->get_gpu_ptr(), storage->size * elem_sz, cpu_src);
++        if (tpu && tpu->is_real_tpu()) {
++            void* dst_token = new_storage->get_gpu_ptr();
++            if (!dst_token) {
++                throw std::runtime_error("[litetorch Error] TPU real path: Tensor::to(TPU) destination has no device token");
++            }
++            tpu->write(dst_token, storage->size * elem_sz, cpu_src);
++        } else {
++            std::memcpy(new_storage->get_cpu_ptr(), cpu_src, storage->size * elem_sz);
++            if (tpu && new_storage->get_gpu_ptr()) {
++                tpu->write(new_storage->get_gpu_ptr(), storage->size * elem_sz, cpu_src);
++            }
+         }
+     } else if (device.type == DeviceType::TPU && final_device.type == DeviceType::CPU) {
+         auto tpu = BackendDispatcher::get().get_tpu_backend();
+@@ -1048,12 +1050,25 @@
+         }
+     } else if (device.type == DeviceType::TPU && final_device.type == DeviceType::TPU) {
+         auto tpu = BackendDispatcher::get().get_tpu_backend();
+-        float* cpu_src = storage->get_cpu_ptr();
+-        std::memcpy(new_storage->get_cpu_ptr(), cpu_src, storage->size * elem_sz);
+-        if (tpu && new_storage->get_gpu_ptr()) {
+-            tpu->write(new_storage->get_gpu_ptr(), storage->size * elem_sz, cpu_src);
++        if (tpu && tpu->is_real_tpu()) {
++            void* src_token = storage->get_gpu_ptr();
++            void* dst_token = new_storage->get_gpu_ptr();
++            if (!src_token || !dst_token) {
++                throw std::runtime_error("[litetorch Error] TPU real path: Tensor::to(TPU) TPU-to-TPU transfer has no device token");
++            }
++            tpu->copy(src_token, dst_token, storage->size * elem_sz);
++        } else {
++            float* cpu_src = storage->get_cpu_ptr();
++            std::memcpy(new_storage->get_cpu_ptr(), cpu_src, storage->size * elem_sz);
++            if (tpu && new_storage->get_gpu_ptr()) {
++                tpu->write(new_storage->get_gpu_ptr(), storage->size * elem_sz, cpu_src);
++            }
+         }
+     } else {
++        auto tpu = BackendDispatcher::get().get_tpu_backend();
++        if (tpu && tpu->is_real_tpu() && (device.type == DeviceType::TPU || final_device.type == DeviceType::TPU)) {
++            throw std::runtime_error("[litetorch Error] TPU real path: Tensor::to has no lowering for this device transfer");
++        }
+         std::memcpy(new_storage->get_cpu_ptr(), storage->get_cpu_ptr(), storage->size * elem_sz);
+     }
+     
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=build2' '--exclude=dist' '--exclude=litetorch.egg-info' '--exclude=*.so' '--exclude=*.o' '--exclude=*.pyc' '--exclude=__pycache__' a/tests/tpu_real_matmul_test.cpp b/tests/tpu_real_matmul_test.cpp
+--- a/tests/tpu_real_matmul_test.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/tpu_real_matmul_test.cpp	2026-11-29 05:39:03.188258671 +0000
+@@ -0,0 +1,249 @@
++#include "litetorch/tensor.h"
++#include "litetorch/ops.h"
++#include "litetorch/backend.h"
++#include "litetorch/tpu.h"
++#include <cstdio>
++#include <cstdlib>
++#include <iostream>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <functional>
++#include <vector>
++#include <chrono>
++#include <stdexcept>
++
++namespace {
++
++int g_failures = 0;
++
++void check(bool ok, const std::string& name) {
++    std::cout << (ok ? "[PASS] " : "[FAIL] ") << name << "\n";
++    if (!ok) ++g_failures;
++}
++
++uint16_t float_to_bf16(float f) {
++    uint32_t bits;
++    std::memcpy(&bits, &f, sizeof(bits));
++    uint32_t lsb = (bits >> 16) & 1u;
++    uint32_t rounding_bias = 0x7FFFu + lsb;
++    bits += rounding_bias;
++    return static_cast<uint16_t>(bits >> 16);
++}
++
++float bf16_to_float(uint16_t b) {
++    uint32_t bits = static_cast<uint32_t>(b) << 16;
++    float f;
++    std::memcpy(&f, &bits, sizeof(f));
++    return f;
++}
++
++std::vector<float> make_data(int64_t n, uint32_t seed) {
++    std::vector<float> v(static_cast<size_t>(n));
++    for (int64_t i = 0; i < n; ++i) {
++        seed = seed * 1664525u + 1013904223u;
++        v[static_cast<size_t>(i)] = static_cast<float>(((seed >> 8) & 0xFFFF) / 32768.0 - 1.0) * 0.5f;
++    }
++    return v;
++}
++
++std::vector<float> cpu_matmul(const std::vector<float>& a, const std::vector<float>& b, int64_t m, int64_t k, int64_t n) {
++    std::vector<float> c(static_cast<size_t>(m * n), 0.0f);
++    for (int64_t i = 0; i < m; ++i) {
++        for (int64_t kk = 0; kk < k; ++kk) {
++            float av = a[static_cast<size_t>(i * k + kk)];
++            for (int64_t j = 0; j < n; ++j) {
++                c[static_cast<size_t>(i * n + j)] += av * b[static_cast<size_t>(kk * n + j)];
++            }
++        }
++    }
++    return c;
++}
++
++double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
++    double worst = 0.0;
++    for (size_t i = 0; i < a.size(); ++i) {
++        double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
++        if (d > worst) worst = d;
++    }
++    return worst;
++}
++
++double max_rel_err(const std::vector<float>& a, const std::vector<float>& b) {
++    double worst = 0.0;
++    for (size_t i = 0; i < a.size(); ++i) {
++        double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
++        double denom = std::max(1.0, std::fabs(static_cast<double>(b[i])));
++        double r = d / denom;
++        if (r > worst) worst = r;
++    }
++    return worst;
++}
++
++bool load_bin(const std::string& path, std::vector<float>& out, size_t expected) {
++    std::FILE* f = std::fopen(path.c_str(), "rb");
++    if (!f) return false;
++    out.resize(expected);
++    size_t got = std::fread(out.data(), sizeof(float), expected, f);
++    std::fclose(f);
++    return got == expected;
++}
++
++std::shared_ptr<litetorch::Tensor> to_tpu(const std::vector<float>& data, const std::vector<int64_t>& shape, litetorch::DataType dtype) {
++    auto cpu = litetorch::Tensor::from_vector(data, shape, litetorch::Device(litetorch::DeviceType::CPU, 0), false, dtype);
++    return cpu->to(litetorch::Device(litetorch::DeviceType::TPU, 0));
++}
++
++std::vector<float> read_f32(const std::shared_ptr<litetorch::Tensor>& t) {
++    auto cpu = t->cpu();
++    std::vector<float> out(static_cast<size_t>(cpu->numel()));
++    float* p = cpu->data_ptr();
++    for (size_t i = 0; i < out.size(); ++i) out[i] = p[i];
++    return out;
++}
++
++bool throws_with(const std::function<void()>& fn, const std::string& needle) {
++    try {
++        fn();
++    } catch (const std::runtime_error& e) {
++        return std::string(e.what()).find(needle) != std::string::npos;
++    } catch (...) {
++        return false;
++    }
++    return false;
++}
++
++double now_ms() {
++    auto t = std::chrono::steady_clock::now();
++    return std::chrono::duration<double, std::milli>(t.time_since_epoch()).count();
++}
++
++}
++
++int main() {
++    std::string mode = litetorch::tpu::mode();
++    bool real = litetorch::tpu::real_available();
++    std::cout << "tpu mode=" << mode << " real_available=" << (real ? 1 : 0) << "\n";
++    check((mode == "real") == real, "mode() agrees with real_available()");
++    check(mode == "real" || mode == "shim" || mode == "unavailable", "mode() is one of real/shim/unavailable");
++    if (!real) {
++        std::cout << "real mode not selected; on-chip checks skipped (Kaggle notebook carries the gate)\n";
++        std::cout << (g_failures == 0 ? "TPU_REAL_MATMUL_TEST PASS\n" : "TPU_REAL_MATMUL_TEST FAIL\n");
++        return g_failures == 0 ? 0 : 1;
++    }
++    check(litetorch::tpu::device_count() > 0, "device_count() is positive from PJRT enumeration");
++    std::cout << "platform_version=" << litetorch::tpu::platform_version() << "\n";
++    std::cout << "device_name(0)=" << litetorch::tpu::get_device_name(0) << "\n";
++    check(!litetorch::tpu::platform_version().empty(), "platform_version() is non-empty");
++    check(!litetorch::tpu::get_device_name(0).empty(), "get_device_name(0) is non-empty");
++
++    struct Shape { int64_t m, k, n; const char* tag; };
++    std::vector<Shape> shapes = {{1, 1, 1, "1x1"}, {3, 5, 7, "3x5x7"}, {127, 129, 131, "127x129x131"}, {512, 512, 512, "512"}};
++    const char* ref_dir = std::getenv("TPU_REAL_REF_DIR");
++    bool gate_mode = ref_dir != nullptr && ref_dir[0] != '\0';
++    if (gate_mode) {
++        std::cout << "xla reference dir=" << ref_dir << "\n";
++    }
++    for (size_t s = 0; s < shapes.size(); ++s) {
++        int64_t m = shapes[s].m;
++        int64_t k = shapes[s].k;
++        int64_t n = shapes[s].n;
++        std::string ftag = std::string("f32_") + shapes[s].tag;
++        std::vector<float> a, b, xla;
++        bool ok = true;
++        if (gate_mode) {
++            ok = load_bin(std::string(ref_dir) + "/in_a_" + ftag + ".bin", a, static_cast<size_t>(m * k));
++            ok = load_bin(std::string(ref_dir) + "/in_b_" + ftag + ".bin", b, static_cast<size_t>(k * n)) && ok;
++            ok = load_bin(std::string(ref_dir) + "/out_xla_" + ftag + ".bin", xla, static_cast<size_t>(m * n)) && ok;
++            check(ok, "torch_xla reference bins present for " + ftag);
++            if (!ok) continue;
++        } else {
++            a = make_data(m * k, 20261129u + static_cast<uint32_t>(s));
++            b = make_data(k * n, 777u + static_cast<uint32_t>(s));
++            xla = cpu_matmul(a, b, m, k, n);
++        }
++        auto ta = to_tpu(a, {m, k}, litetorch::DataType::FP32);
++        auto tb = to_tpu(b, {k, n}, litetorch::DataType::FP32);
++        auto out = litetorch::Ops::matmul(ta, tb);
++        std::vector<float> got = read_f32(out);
++        double d = max_abs_diff(got, xla);
++        std::cout << "fp32 " << m << "x" << k << "x" << n << " max_abs_diff=" << d << (gate_mode ? " vs torch_xla" : " vs CPU") << "\n";
++        check(d < (gate_mode ? 1e-4 : 0.1), gate_mode ? "fp32 matmul gate 1e-4 vs torch_xla (identical inputs)" : "fp32 matmul smoke bound vs CPU reference");
++    }
++
++    for (size_t s = 0; s < shapes.size(); ++s) {
++        int64_t m = shapes[s].m;
++        int64_t k = shapes[s].k;
++        int64_t n = shapes[s].n;
++        std::string btag = std::string("bf16_") + shapes[s].tag;
++        std::vector<float> a, b, xla_fp32;
++        bool ok = true;
++        if (gate_mode) {
++            ok = load_bin(std::string(ref_dir) + "/in_a_" + btag + ".bin", a, static_cast<size_t>(m * k));
++            ok = load_bin(std::string(ref_dir) + "/in_b_" + btag + ".bin", b, static_cast<size_t>(k * n)) && ok;
++            ok = load_bin(std::string(ref_dir) + "/out_xla_fp32_" + btag + ".bin", xla_fp32, static_cast<size_t>(m * n)) && ok;
++            check(ok, "torch_xla FP32 reference bins present for " + btag);
++            if (!ok) continue;
++        } else {
++            a = make_data(m * k, 20261129u + static_cast<uint32_t>(s));
++            b = make_data(k * n, 777u + static_cast<uint32_t>(s));
++            std::vector<float> ar(a.size());
++            std::vector<float> br(b.size());
++            for (size_t i = 0; i < a.size(); ++i) ar[i] = bf16_to_float(float_to_bf16(a[i]));
++            for (size_t i = 0; i < b.size(); ++i) br[i] = bf16_to_float(float_to_bf16(b[i]));
++            xla_fp32 = cpu_matmul(ar, br, m, k, n);
++        }
++        auto ta = to_tpu(a, {m, k}, litetorch::DataType::BF16);
++        auto tb = to_tpu(b, {k, n}, litetorch::DataType::BF16);
++        auto out = litetorch::Ops::matmul(ta, tb);
++        std::vector<float> got = read_f32(out);
++        double r = max_rel_err(got, xla_fp32);
++        std::cout << "bf16 " << m << "x" << k << "x" << n << " max_rel_err=" << r << (gate_mode ? " vs torch_xla FP32 reference" : " vs CPU FP32 reference") << "\n";
++        check(r < 1e-2, gate_mode ? "bf16 matmul tolerance vs torch_xla FP32 reference from BF16-rounded inputs" : "bf16 matmul tolerance vs FP32 reference from BF16-rounded inputs");
++    }
++
++    check(gate_mode, "xla-vs-xla gate evaluated (TPU_REAL_REF_DIR with torch_xla reference bins)");
++
++    size_t cache_before = litetorch::tpu::compile_cache_size();
++    {
++        std::vector<float> a = make_data(4096 * 4096, 4242u);
++        std::vector<float> b = make_data(4096 * 4096, 5151u);
++        auto ta = to_tpu(a, {4096, 4096}, litetorch::DataType::FP32);
++        auto tb = to_tpu(b, {4096, 4096}, litetorch::DataType::FP32);
++        double t0 = now_ms();
++        auto out1 = litetorch::Ops::matmul(ta, tb);
++        litetorch::tpu::synchronize();
++        double cold_ms = now_ms() - t0;
++        size_t cache_after_cold = litetorch::tpu::compile_cache_size();
++        t0 = now_ms();
++        auto out2 = litetorch::Ops::matmul(ta, tb);
++        litetorch::tpu::synchronize();
++        double warm_ms = now_ms() - t0;
++        size_t cache_after_warm = litetorch::tpu::compile_cache_size();
++        std::vector<float> g1 = read_f32(out1);
++        std::vector<float> g2 = read_f32(out2);
++        std::cout << "4096^3 fp32 cold_ms=" << cold_ms << " warm_ms=" << warm_ms << " cache=" << cache_before << "->" << cache_after_cold << "->" << cache_after_warm << "\n";
++        check(cache_after_cold == cache_before + 1, "first 4096^3 compile adds one cache entry");
++        check(cache_after_warm == cache_after_cold, "repeat 4096^3 reuses the cached executable");
++        check(max_abs_diff(g1, g2) == 0.0, "repeat 4096^3 is bit-identical");
++        bool finite = true;
++        for (size_t i = 0; i < g1.size(); i += 1048576) {
++            if (!std::isfinite(g1[i])) finite = false;
++        }
++        check(finite, "4096^3 output is finite");
++    }
++
++    {
++        std::vector<float> a = make_data(4 * 4, 11u);
++        std::vector<float> b = make_data(4 * 4, 22u);
++        auto ta = to_tpu(a, {4, 4}, litetorch::DataType::FP32);
++        auto tb = to_tpu(b, {4, 4}, litetorch::DataType::FP32);
++        auto tat = ta->transpose(0, 1);
++        check(throws_with([&]() { litetorch::Ops::matmul(tat, tb); }, "not yet lowered"), "transposed matmul throws (step 2 not landed)");
++        check(throws_with([&]() { litetorch::Ops::sum(ta); }, "has no lowering"), "sum throws (step 5 not landed)");
++        check(throws_with([&]() { ta->data_ptr(); }, "TPU real path"), "data_ptr on a real-mode TPU tensor throws");
++    }
++
++    std::cout << (g_failures == 0 ? "TPU_REAL_MATMUL_TEST PASS\n" : "TPU_REAL_MATMUL_TEST FAIL\n");
++    return g_failures == 0 ? 0 : 1;
++}
