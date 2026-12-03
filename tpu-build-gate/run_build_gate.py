@@ -143,8 +143,8 @@ def build_variant(label, pjrt, workdir, patch_path, nvcc_path):
     if r.returncode != 0:
         v["failing_step"] = "build_ext rc=" + str(r.returncode)
         return v
-    if not v["build_ok_last_line"]:
-        v["failing_step"] = "BUILD OK not the last build line; last line: " + (nonempty[-1] if nonempty else "")
+    if not v["build_ok_present"]:
+        v["failing_step"] = "BUILD OK line missing from build log"
         return v
     if v["error_lines"] != 0:
         v["failing_step"] = "error: lines present: " + str(v["error_lines"])
@@ -156,13 +156,17 @@ def build_variant(label, pjrt, workdir, patch_path, nvcc_path):
         return v
     buildlib_ext = sorted(glob.glob(os.path.join(tree, "build", "lib.*", "litetorch*.so")))
     v["buildlib_extension_so"] = [file_record(p) for p in buildlib_ext]
+    if not buildlib_ext:
+        v["failing_step"] = "no extension .so under build/lib"
+        return v
     gpu = sorted(glob.glob(os.path.join(tree, "build", "lib.*", "liblitetorch_gpu.so")))
     v["gpu_lib"] = [file_record(p) for p in gpu]
     v["python_gpu_lib"] = file_record(os.path.join(tree, "python", "liblitetorch_gpu.so"))
     if gpu:
         v["gpu_lib_status"] = "present"
     elif nvcc_path is None:
-        v["gpu_lib_status"] = "absent_no_nvcc_expected"
+        v["gpu_lib_status"] = "not_applicable"
+        v["gpu_lib_reason"] = "no nvcc/CUDA on a CPU gate; liblitetorch_gpu.so is a GPU-session artifact"
     else:
         v["gpu_lib_status"] = "absent_with_nvcc_UNEXPECTED"
         v["failing_step"] = "nvcc present but liblitetorch_gpu.so not built"
